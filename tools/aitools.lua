@@ -1050,10 +1050,13 @@ function ai_showLuaScript(args)
 end
 
 function ai_getLuaEngineScript(args)
-  local f=getApplication()[args.LuaEngineReference]
+  local f
+  if args.LuaEngineReference then  
+    f=getApplication()[args.LuaEngineReference]
+  end  
   
   if f==nil then
-    return {error='Invalid LuaEngineReference'}
+    f=getLuaEngine()    
   end 
   
   local script
@@ -1066,14 +1069,17 @@ function ai_getLuaEngineScript(args)
 end
 
 function ai_setLuaEngineScript(args)
-  local f=getApplication()[args.LuaEngineReference]
+  local f  
+  if args.LuaEngineReference then  
+    f=getApplication()[args.LuaEngineReference]
+  end
   
   if f==nil then
-    return {error='Invalid LuaEngineReference'}
+    f=getLuaEngine()    
   end 
   
   synchronize(function()
-    f.mscript.lines.text=script
+    f.mscript.lines.text=args.script
   end)  
   return {status='success'}
 end
@@ -1517,21 +1523,25 @@ registerAITool('readString', [[Reads a string of memory from a memory address]],
                
 
                
-registerAITool('showLuaScript',[[Opens a new Lua engine window and inserts the provided Lua script in the editor field. It returns a LuaEngineReference you can use with setLuaEngineScript]],{LuaScript={type='STRING', description='The script to show in the editor section'}},{'LuaScript'},ai_showLuaScript)                                         
+registerAITool('showLuaScript',[[Opens a new Lua engine window and inserts the provided Lua script in the editor field. It returns a LuaEngineReference you can use with setLuaEngineScript]],
+                                                  {
+                                                    LuaScript={type='STRING', description='The script to show in the editor section. If no LuaScriptReference is provided it will create a new window'},
+                                                    LuaEngineReference={type='STRING', description='The identifier(Name) of the specified Lua engine window. If not provided or non-existant anymore it use the default lua engine window'}                                                    
+                                                  },{'LuaScript'},ai_showLuaScript)                                         
 
 registerAITool('getLuaEngineScript',[[retrieves the lua script from a specific lua engine window]],
                                                   {
-                                                    LuaEngineReference={type='STRING', description='The unique identifier of the Lua engine window'}
+                                                    LuaEngineReference={type='STRING', description='The identifier(Name) of the specified Lua engine window. If not provided or non-existant anymore it will get the script from the default lua engine window'}
                                                   },
-                                                  {'LuaEngineReference'},--
+                                                  {},--
                                                   ai_getLuaEngineScript)
 
 registerAITool('setLuaEngineScript',[[sets the lua script in a specific lua engine window]],
                                                   {
-                                                    LuaEngineReference={type='INTEGER', description='The identifier of the lua engine window.  If not provided WindowID will be 0, which is the default Lua Engine window'},
+                                                    LuaEngineReference={type='STRING', description='The identifier(Name) of the lua engine window.  If not provided the default LuaEngine window will be used'},
                                                     script={type='STRING', description='The new lua script'}
                                                   },
-                                                  {'LuaEngineReference','script'},
+                                                  {'script'},
                                                   ai_setLuaEngineScript)
 
 
