@@ -16,6 +16,7 @@ Exhaustive API reference for `autorun/monoscript.lua` and its interaction with `
 9. [CE Structure Dissector & GUI Integration](#9-ce-structure-dissector--gui-integration)
 10. [Auto Assembler Commands](#10-auto-assembler-commands)
 11. [Unity Engine Scene & GameObject Subsystem](#11-unity-engine-scene--gameobject-subsystem)
+12. [CLI Metadata Tokens & Universal Resolution](#12-cli-metadata-tokens--universal-resolution)
 
 ---
 
@@ -254,6 +255,19 @@ Queries the runtime unboxed byte size and memory alignment requirement of a stru
 - **Parameters**: `domain` (`qword`, optional), `class` (`qword`).
 - **Returns**: `qword` - Pointer to `MonoVTable` in target memory. (On IL2CPP, returns the class pointer).
 
+### `mono_findClassByToken([image], token)`
+Finds a class definition or reference by its 32-bit CLI metadata token (`0x02XXXXXX` TypeDef or `0x01XXXXXX` TypeRef).
+- **Parameters**:
+  - `image` (`qword`, optional, default `0`): Target `MonoImage*`. If `0` or omitted, searches across all loaded assembly images.
+  - `token` (`dword`): 32-bit metadata token (e.g. `0x02000015` or raw integer index).
+  - *Note*: Also accepts single-argument invocation: `mono_findClassByToken(token)`.
+- **Returns**: `qword` - `MonoClass*` handle, or `nil` if not found.
+
+### `mono_class_getToken(class)`
+Retrieves the 32-bit TypeDef CLI metadata token for a class.
+- **Parameters**: `class` (`qword`): `MonoClass*` handle.
+- **Returns**: `dword` - 32-bit token (e.g. `0x02000000 | rowIndex`), or `0` if unavailable.
+
 ---
 
 ## 5. Fields & Static Variables
@@ -307,6 +321,20 @@ Convenience wrapper that resolves vtable automatically.
 
 ### `mono_class_setStaticFieldValue(class, field, value)`
 Convenience wrapper that resolves vtable automatically and updates static field value.
+
+### `mono_findFieldByToken([image], token, [opt_class])`
+Finds a field definition or member reference by its 32-bit CLI metadata token (`0x04XXXXXX` FieldDef or `0x0AXXXXXX` MemberRef).
+- **Parameters**:
+  - `image` (`qword`, optional, default `0`): Target `MonoImage*`. If `0` or omitted, searches across all images.
+  - `token` (`dword`): 32-bit metadata token (e.g. `0x04000003`).
+  - `opt_class` (`qword`, optional, default `0`): Owning `MonoClass*` hint to accelerate resolution.
+  - *Note*: Also accepts single-argument invocation: `mono_findFieldByToken(token)`.
+- **Returns**: `qword` - `MonoClassField*` handle, or `nil` if not found.
+
+### `mono_field_getToken(field)`
+Retrieves the 32-bit FieldDef CLI metadata token for a field.
+- **Parameters**: `field` (`qword`): `MonoClassField*` handle.
+- **Returns**: `dword` - 32-bit token (e.g. `0x04000000 | rowIndex`), or `0` if unavailable.
 
 ---
 
@@ -402,8 +430,30 @@ Specializes (inflates) an open generic method definition with concrete type argu
 - **Returns**: `qword` - Memory address of native executable machine code!
 - **Notes**: In Mono, this JIT compiles the method if not already compiled. In IL2CPP, this returns the pre-compiled AOT native code address.
 
-### `mono_method_disassemble(method)`
-- **Returns**: `string` - CIL bytecode disassembly text. (Returns empty string on IL2CPP).
+### `mono_findMethodByToken([image], token, [opt_class])`
+Finds a method definition or member reference by its 32-bit CLI metadata token (`0x06XXXXXX` MethodDef, `0x0AXXXXXX` MemberRef, or `0x2BXXXXXX` MethodSpec).
+- **Parameters**:
+  - `image` (`qword`, optional, default `0`): Target `MonoImage*`. If `0` or omitted, searches across all images.
+  - `token` (`dword`): 32-bit metadata token (e.g. `0x06000012`).
+  - `opt_class` (`qword`, optional, default `0`): Owning `MonoClass*` hint to accelerate resolution.
+  - *Note*: Also accepts single-argument invocation: `mono_findMethodByToken(token)`.
+- **Returns**: `qword` - `MonoMethod*` handle, or `nil` if not found.
+
+### `mono_method_getToken(method)`
+Retrieves the 32-bit MethodDef CLI metadata token for a method.
+- **Parameters**: `method` (`qword`): `MonoMethod*` handle.
+- **Returns**: `dword` - 32-bit token (e.g. `0x06000000 | rowIndex`), or `0` if unavailable.
+
+### `mono_method_disassemble(method, [annotateTokens])`
+Disassembles managed method IL bytecode into readable CIL assembly instructions.
+- **Parameters**:
+  - `method` (`qword`): `MonoMethod*` handle.
+  - `annotateTokens` (`boolean`, optional, default `true`): When `true`, automatically parses 32-bit CLI metadata tokens (`0x06...`, `0x04...`, `0x70...`, etc.) on each instruction line, resolves them via `mono_resolveToken`, and appends inline annotations:
+    - Methods: ` ; [ClassName::MethodName]`
+    - Fields: ` ; [ClassName.FieldName]`
+    - Classes: ` ; [Namespace.ClassName]`
+    - Strings: ` ; ["StringLiteral"]`
+- **Returns**: `string` - CIL bytecode disassembly text with inline symbol comments (returns empty string on IL2CPP).
 
 ### `mono_getILCodeFromMethod(method)`
 - **Returns**: `address, size` - Base address and byte count of CIL bytecode in memory. (Returns `nil` on IL2CPP).
@@ -504,6 +554,14 @@ Allocates a new managed `System.String` object in the target process.
 Reads a managed `System.String` instance from target memory.
 - **Parameters**: `stringobject` (`qword`) - Address of managed string object.
 - **Returns**: `string` - Decoded text.
+
+### `mono_findStringByToken([image], token)`
+Retrieves a literal string from the metadata User String (`#US`) heap using its 32-bit token (`0x70XXXXXX`).
+- **Parameters**:
+  - `image` (`qword`, optional, default `0`): Target `MonoImage*`. If `0` or omitted, searches across all loaded images.
+  - `token` (`dword`): 32-bit metadata user string token (e.g. `0x70000001`).
+  - *Note*: Also accepts single-argument invocation: `mono_findStringByToken(token)`.
+- **Returns**: `string` - Decoded UTF-8 string literal, or `nil` if not found.
 
 ### `mono_array_new(class, count)`
 Allocates a new single-dimensional managed array.
@@ -910,4 +968,134 @@ Opens the graphical Unity Scene Explorer window.
     - *Destroy GameObject*
   - **Component Context Menu**: Right-click components to Dissect Structure or invoke methods via `mono_invoke_method_dialog`.
   - **Shortcut**: Accessible from the main CE menu under **Mono -> Unity Scene Explorer** (`Ctrl+Alt+U`).
+
+---
+
+## 12. CLI Metadata Tokens & Universal Resolution
+
+### CLI Metadata Token Architecture
+In managed Common Intermediate Language (CIL) bytecode and metadata streams (ECMA-335 Partition II), methods, classes, fields, and strings are referenced by 32-bit metadata tokens rather than absolute memory addresses. A CLI token consists of:
+- **Table Type (High 8 bits)**: Identifies the metadata stream or table index.
+- **Row Index (Low 24 bits)**: 1-based index into the corresponding table (or byte offset into the `#US` blob heap).
+
+| Token Type Constant | Hex Prefix | ECMA Table | Description |
+| :--- | :--- | :--- | :--- |
+| `MONO_TOKEN_TYPE_REF` | `0x01` | `TypeDef/TypeRef` | Type reference defined in an external assembly |
+| `MONO_TOKEN_TYPE_DEF` | `0x02` | `TypeDef` | Type definition defined within the current image |
+| `MONO_TOKEN_FIELD_DEF` | `0x04` | `Field` | Field definition on a type |
+| `MONO_TOKEN_METHOD_DEF` | `0x06` | `Method` | Method definition |
+| `MONO_TOKEN_MEMBER_REF` | `0x0A` | `MemberRef` | Method or field reference on an external/generic type |
+| `MONO_TOKEN_TYPE_SPEC` | `0x1B` | `TypeSpec` | Generic type instantiation or array specification |
+| `MONO_TOKEN_METHOD_SPEC` | `0x2B` | `MethodSpec` | Generic method instantiation |
+| `MONO_TOKEN_STRING` | `0x70` | `#US` Blob Heap | User String literal |
+
+### Multi-Tier Resolution Pipeline
+Cheat Engine's token resolution architecture implements a robust multi-tier fallback pipeline to guarantee resolution across both standard Mono JIT runtimes and stripped/embedded runtimes:
+1. **Tier 1 - Fast-Path Direct Native API**:
+   - Methods: `mono_get_method(image, token, nil)`.
+   - Classes: `mono_class_get(image, token)`.
+   - Fields: `mono_field_from_token(image, token, nil)`.
+   - Universal: `mono_ldtoken(image, token, nil, nil)`.
+2. **Tier 2 - Offline Metadata Table Decoding**:
+   - Directly parses Mono image metadata tables (`MONO_TABLE_METHOD`, `MONO_TABLE_TYPEDEF`, `MONO_TABLE_FIELD`, `MONO_TABLE_MEMBERREF`) and user string blobs (`#US`) using row decoding without triggering JIT compilation.
+3. **Tier 3 - Exhaustive Roster Scan Fallback**:
+   - Iterates all loaded assemblies and enumerates classes, methods, and fields, matching extracted tokens (`mono_method_getToken`, `mono_class_getToken`, `mono_field_getToken`) against the queried token.
+
+---
+
+### `mono_resolveToken([image], token, [opt_class])`
+Universal polymorphic metadata token resolver. Automatically identifies the token category, decodes the target entity, and returns a descriptor table with handles, names, and metadata.
+
+- **Parameters**:
+  - `image` (`qword`, optional, default `0`): Target `MonoImage*`. If `0` or omitted, searches across all loaded assemblies.
+  - `token` (`dword`): 32-bit CLI metadata token (e.g. `0x06000042`, `0x04000010`, `0x70000005`).
+  - `opt_class` (`qword`, optional): Hint declaring `MonoClass*` pointer to accelerate MemberRef/FieldDef resolution.
+  - *Note*: Also accepts single-argument invocation: `mono_resolveToken(token)`.
+- **Returns**: `table` or `nil` on failure. The return table structure depends on the token category:
+  - **Class / TypeDef / TypeRef** (`0x01XXXXXX`, `0x02XXXXXX`, `0x1BXXXXXX`):
+    ```lua
+    {
+      type = "class",
+      handle = classHandle,   -- MonoClass*
+      name = "PlayerController",
+      namespace = "Game.Gameplay"
+    }
+    ```
+  - **Method / MethodDef / MemberRef / MethodSpec** (`0x06XXXXXX`, `0x0AXXXXXX`, `0x2BXXXXXX`):
+    ```lua
+    {
+      type = "method",
+      handle = methodHandle,  -- MonoMethod*
+      name = "TakeDamage",
+      class = classHandle,    -- MonoClass* of declaring class
+      className = "Game.Gameplay.PlayerController"
+    }
+    ```
+  - **Field / FieldDef / MemberRef** (`0x04XXXXXX`, `0x0AXXXXXX`):
+    ```lua
+    {
+      type = "field",
+      handle = fieldHandle,   -- MonoClassField*
+      name = "m_Health",
+      class = classHandle,    -- MonoClass* of declaring class
+      className = "Game.Gameplay.PlayerController",
+      offset = 48             -- byte offset within instance layout
+    }
+    ```
+  - **User String Literal** (`0x70XXXXXX`):
+    ```lua
+    {
+      type = "string",
+      value = "SuperSecretCheatCode"
+    }
+    ```
+
+---
+
+### Disassembly Annotation & Instruction Inspection
+When disassembling CIL bytecode using `mono_method_disassemble(method, [annotateTokens])`, instructions that reference metadata tokens (such as `call`, `callvirt`, `newobj`, `ldfld`, `stfld`, `ldsfld`, `stsfld`, `ldstr`, `ldtoken`) are automatically enriched with inline comments:
+
+```lua
+local method = mono_findMethod("", "PlayerController", "Update")
+local instructions = mono_method_disassemble(method) -- annotateTokens defaults to true
+
+for _, ins in ipairs(instructions) do
+  print(ins)
+end
+```
+
+**Example Disassembly Output**:
+```text
+IL_0000: ldarg.0
+IL_0001: ldfld 0x04000012 ; [PlayerController.m_CurrentHealth]
+IL_0006: ldc.i4.0
+IL_0007: bgt.s IL_0018
+IL_0009: ldarg.0
+IL_000a: ldstr 0x7000002b ; ["Player is dead, respawning..."]
+IL_000f: callvirt 0x06000084 ; [PlayerController::Die]
+IL_0014: pop
+IL_0015: ret
+IL_0018: ret
+```
+
+### Manual Token Inspection Example
+```lua
+-- Disassemble without annotations to get raw token bytes
+local rawInstructions = mono_method_disassemble(method, false)
+
+-- Programmatically resolve a known token
+local token = 0x06000084
+local res = mono_resolveToken(token)
+
+if res and res.type == "method" then
+  print(string.format("Resolved method: %s::%s at %X", res.className, res.name, res.handle))
+  local nativeAddr = mono_compile_method(res.handle)
+  print(string.format("JIT Address: %X", nativeAddr))
+elseif res and res.type == "field" then
+  print(string.format("Resolved field: %s.%s (offset 0x%X)", res.className, res.name, res.offset))
+elseif res and res.type == "string" then
+  print(string.format("Resolved string literal: %q", res.value))
+end
+```
+
 

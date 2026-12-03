@@ -670,6 +670,14 @@ function ai_readMemoryBlock(args)
     return {error='Invalid address'}  
   end
   
+  if count==nil then
+    count=1
+  end
+  
+  if elementType==nil then
+    elementType = 'vtByte'
+  end
+  
   local reader=readFunctions[elementType]
   if reader==nil then
     return {error='The elementtype is invalid'}    
