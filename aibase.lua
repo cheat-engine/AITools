@@ -127,9 +127,9 @@ customProviders = {
   ['Anthropic'] = {
     protocol = 'anthropic',
     defaultEndpoint = 'https://api.anthropic.com/v1/messages',
-    defaultModel = 'claude-3-7-sonnet-latest',
+    defaultModel = 'claude-opus-5-5',
     obtainKeyUrl = 'https://console.anthropic.com/settings/keys',
-    models = {'claude-3-7-sonnet-latest', 'claude-3-5-sonnet-latest', 'claude-3-5-haiku-latest', 'claude-3-opus-latest'},
+    models = {'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2', 'claude-opus-4-8'},
     requiresKey = true
   },
   ['DeepSeek'] = {
@@ -228,6 +228,9 @@ function modelSupportsReasoning(protocol, modelname)
     if m:find('claude%-3%-7') or m:find('claude%-3%.7') or m:find('claude%-4') then
       return true
     end
+    if anthropicUsesAdaptiveThinking(m) or m:find('claude%-%a+%-4') then
+      return true
+    end
     return false
 
   elseif protocol == 'openai' then
@@ -286,6 +289,99 @@ function resolveAnthropicBudget(level)
   end
 
   return nil
+end
+
+--Claude Opus/Sonnet 4.6+, all Claude 5.x, Fable and Mythos models use adaptive thinking + effort.
+--On those, thinking {type='enabled', budget_tokens=N} is rejected (400) and most 5.x models also reject {type='disabled'}
+function anthropicUsesAdaptiveThinking(modelname)
+  local m = (modelname or ''):lower()
+  if m:find('fable') or m:find('mythos') then return true end
+  if m:find('claude%-%a+%-[5-9]') then return true end      --claude-opus-5-5, claude-sonnet-5, claude-haiku-5-5
+  if m:find('claude%-%a+%-4%-[6-9]') then return true end   --claude-opus-4-6 ... claude-opus-4-8
+  return false
+end
+
+--Thinking level -> output_config.effort for adaptive thinking models (nil = leave the model default)
+function resolveAnthropicEffort(level)
+  if level == nil or level == '' or level == 'Default' then
+    return nil
+  end
+  local num = tonumber(level)
+  if num then
+    if num <= 2048 then return 'low'
+    elseif num <= 16384 then return 'medium'
+    else return 'high' end
+  end
+  if level == 'Off' or level == 'Low' then --thinking can't be switched off on most 5.x models, lowest effort is the closest
+    return 'low'
+  elseif level == 'Medium' then
+    return 'medium'
+  elseif level == 'High' then
+    return 'high'
+  end
+  return nil
+end
+
+--Tracks every streamed content block of an Anthropic response so the assistant turn can be sent back unchanged
+--(Claude 5.x checks that earlier turns, including their thinking blocks, were not edited)
+function anthropicTrackBlock(blocks, chunk)
+  local idx = chunk.index
+  if idx == nil then return end
+  if chunk.type == 'content_block_start' and chunk.content_block then
+    local cb = chunk.content_block
+    local b = { type = cb.type }
+    if cb.type == 'text' then
+      b.text = cb.text or ''
+    elseif cb.type == 'thinking' then
+      b.thinking = cb.thinking or ''
+      b.signature = cb.signature or ''
+    elseif cb.type == 'tool_use' then
+      b.id = cb.id
+      b.name = cb.name
+      b.partial_json = ''
+    else
+      b = cb --redacted_thinking and anything unknown: keep as-is
+    end
+    blocks[idx] = b
+  elseif chunk.type == 'content_block_delta' and chunk.delta and blocks[idx] then
+    local b = blocks[idx]
+    local d = chunk.delta
+    if d.type == 'text_delta' and d.text then
+      b.text = (b.text or '') .. d.text
+    elseif d.type == 'thinking_delta' and d.thinking then
+      b.thinking = (b.thinking or '') .. d.thinking
+    elseif d.type == 'signature_delta' and d.signature then
+      b.signature = (b.signature or '') .. d.signature
+    elseif d.type == 'input_json_delta' and d.partial_json then
+      b.partial_json = (b.partial_json or '') .. d.partial_json
+    end
+  end
+end
+
+function anthropicBlocksToContent(blocks)
+  local indices = {}
+  for idx in pairs(blocks) do table.insert(indices, idx) end
+  table.sort(indices)
+
+  local content = {}
+  for _, idx in ipairs(indices) do
+    local b = blocks[idx]
+    if b.type == 'tool_use' then
+      local input = {}
+      if b.partial_json and b.partial_json ~= '' then
+        local ok, decoded = pcall(jsonparser.decode, b.partial_json)
+        if ok and type(decoded) == 'table' then input = decoded end
+      end
+      table.insert(content, { type = 'tool_use', id = b.id, name = b.name, input = input })
+    elseif b.type == 'text' then
+      if b.text and b.text ~= '' then --empty text blocks are rejected
+        table.insert(content, { type = 'text', text = b.text })
+      end
+    else
+      table.insert(content, b)
+    end
+  end
+  return content
 end
 
 function resolveOpenAIReasoningEffort(level)
@@ -1145,10 +1241,27 @@ Accept: text/event-stream]]
       local tools = buildToolsForAnthropic()
 
       while true do
+        local reqBody = {
+          model = modelname,
+          max_tokens = 16000,
+          system = fullSystemText,
+          messages = data.history.anthropic_messages,
+          stream = true
+        }
         if tools then
           reqBody.tools = tools
         end
-        if modelSupportsReasoning('anthropic', modelname) then
+        if anthropicUsesAdaptiveThinking(modelname) then
+          --Claude 4.6+ / 5.x: budget_tokens and (on most 5.x models) {type='disabled'} are rejected with a 400
+          local effort = resolveAnthropicEffort(thinkingLevel)
+          if thinkingLevel == 'Off' and (modelname or ''):lower():find('claude%-%a+%-4%-[6-9]') then
+            effort = nil --Opus/Sonnet 4.6-4.8 run without thinking when the thinking parameter is left out
+          end
+          if effort then
+            reqBody.thinking = { type = 'adaptive' }
+            reqBody.output_config = { effort = effort }
+          end
+        elseif modelSupportsReasoning('anthropic', modelname) then
           local anthropicBudget = resolveAnthropicBudget(thinkingLevel)
           if anthropicBudget then
             reqBody.thinking = {
@@ -1168,6 +1281,7 @@ Accept: text/event-stream]]
 
         local turnStreamedText = ''
         local turnToolUses = {}
+        local turnBlocks = {} --every content block of this turn (text/thinking/redacted_thinking/tool_use) by index, so it can be sent back unchanged
         local sseBuffer = ''
 
         if data.self and (not data.FullAnswerOnly) then
@@ -1183,6 +1297,7 @@ Accept: text/event-stream]]
                 if payload ~= '' then
                   local ok, chunk = pcall(jsonparser.decode, payload)
                   if ok and chunk then
+                    anthropicTrackBlock(turnBlocks, chunk)
                     if chunk.type == 'content_block_start' then
                       local cb = chunk.content_block
                       if cb and cb.type == 'tool_use' then
@@ -1234,8 +1349,10 @@ Accept: text/event-stream]]
         local parsedFinalText = ''
         local toolUsesToExecute = {}
 
+        local verbatimContent = nil --assistant content to store in the history, unchanged (keeps thinking blocks)
         local isJson, jsonObj = pcall(jsonparser.decode, result)
         if isJson and jsonObj and jsonObj.content and type(jsonObj.content) == 'table' then
+          verbatimContent = jsonObj.content
           for _, block in ipairs(jsonObj.content) do
             if block.type == 'text' and block.text then
               parsedFinalText = parsedFinalText .. block.text
@@ -1262,6 +1379,7 @@ Accept: text/event-stream]]
                 if payload ~= '' then
                   local ok, chunk = pcall(jsonparser.decode, payload)
                   if ok and chunk then
+                    anthropicTrackBlock(turnBlocks, chunk) --idempotent: content_block_start resets the block
                     if chunk.type == 'content_block_start' then
                       local cb = chunk.content_block
                       if cb and cb.type == 'tool_use' then
@@ -1307,18 +1425,30 @@ Accept: text/event-stream]]
 
         textresult = textresult .. parsedFinalText
 
+        if verbatimContent == nil then
+          verbatimContent = anthropicBlocksToContent(turnBlocks)
+        end
+        if verbatimContent and #verbatimContent > 0 then
+          setmetatable(verbatimContent, { isArray = true })
+        else
+          verbatimContent = nil
+        end
+
         if #toolUsesToExecute > 0 then
-          local assistantBlocks = {}
-          if parsedFinalText ~= '' then
-            table.insert(assistantBlocks, { type = 'text', text = parsedFinalText })
-          end
-          for _, tu in ipairs(toolUsesToExecute) do
-            table.insert(assistantBlocks, {
-              type = 'tool_use',
-              id = tu.id,
-              name = tu.name,
-              input = tu.input
-            })
+          local assistantBlocks = verbatimContent
+          if assistantBlocks == nil then
+            assistantBlocks = {}
+            if parsedFinalText ~= '' then
+              table.insert(assistantBlocks, { type = 'text', text = parsedFinalText })
+            end
+            for _, tu in ipairs(toolUsesToExecute) do
+              table.insert(assistantBlocks, {
+                type = 'tool_use',
+                id = tu.id,
+                name = tu.name,
+                input = tu.input
+              })
+            end
           end
           table.insert(data.history.anthropic_messages, {
             role = 'assistant',
@@ -1339,7 +1469,12 @@ Accept: text/event-stream]]
             content = toolResultBlocks
           })
         else
-          if parsedFinalText ~= '' then
+          if verbatimContent then
+            table.insert(data.history.anthropic_messages, {
+              role = 'assistant',
+              content = verbatimContent
+            })
+          elseif parsedFinalText ~= '' then
             table.insert(data.history.anthropic_messages, {
               role = 'assistant',
               content = parsedFinalText
