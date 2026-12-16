@@ -1026,56 +1026,51 @@ Accept: text/event-stream]]
         local inputtext = jsonparser.encode(reqBody)
         data.lastinputtext = inputtext
 
+        local isStreaming = (data.self ~= nil) and (not data.FullAnswerOnly)
         local turnStreamedText = ''
         local turnAccumToolCalls = {}
         local sseBuffer = ''
 
-        if data.self and (not data.FullAnswerOnly) then
-          data.Internet.OnReceiveData = function(sender, received)
-            sseBuffer = sseBuffer .. received
-            while true do
-              local nl = sseBuffer:find('\n')
-              if not nl then break end
-              local line = sseBuffer:sub(1, nl - 1):gsub('^%s+', ''):gsub('%s+$', '')
-              sseBuffer = sseBuffer:sub(nl + 1)
-              if line:sub(1, 6) == 'data: ' then
-                local payload = line:sub(7):gsub('^%s+', '')
-                if payload ~= '[DONE]' and payload ~= '' then
-                  local ok, chunk = pcall(jsonparser.decode, payload)
-                  if ok and chunk then
-                    if chunk.error then
-                      local errMsg = chunk.error.message or tostring(chunk.error)
-                      synchronize(function()
-                        data.self.mOutput.lines.add(' *Error:' .. errMsg .. '*\n\r')
-                      end)
-                    elseif chunk.choices and chunk.choices[1] then
-                      local delta = chunk.choices[1].delta
-                      if delta then
-                        if delta.content and delta.content ~= '' then
-                          turnStreamedText = turnStreamedText .. delta.content
-                          synchronize(function()
-                            data.self.mOutput.lines.text = data.self.mOutput.lines.text .. delta.content
-                            data.self.mOutput.SelStart = #data.self.mOutput.lines.text
-                          end)
-                        end
-                        if delta.tool_calls then
-                          for _, tc in ipairs(delta.tool_calls) do
-                            local idx = tc.index or 0
-                            turnAccumToolCalls[idx] = turnAccumToolCalls[idx] or { id = '', name = '', arguments = '' }
-                            if tc.id and tc.id ~= '' then
-                              turnAccumToolCalls[idx].id = tc.id
-                            end
-                            if tc['function'] then
-                              if tc['function'].name and tc['function'].name ~= '' then
-                                turnAccumToolCalls[idx].name = turnAccumToolCalls[idx].name .. tc['function'].name
-                              end
-                              if tc['function'].arguments and tc['function'].arguments ~= '' then
-                                turnAccumToolCalls[idx].arguments = turnAccumToolCalls[idx].arguments .. tc['function'].arguments
-                              end
-                            end
-                          end
-                        end
-                      end
+        local function handleOpenAISSEPayload(payload)
+          if payload == '[DONE]' or payload == '' then return end
+          local ok, chunk = pcall(jsonparser.decode, payload)
+          if not (ok and chunk) then return end
+
+          if chunk.error then
+            local errMsg = chunk.error.message or tostring(chunk.error)
+            if data.self then
+              synchronize(function()
+                data.self.mOutput.lines.add(' *Error:' .. errMsg .. '*\n\r')
+              end)
+            end
+            return
+          end
+
+          if chunk.choices and chunk.choices[1] then
+            local delta = chunk.choices[1].delta
+            if delta then
+              if delta.content and delta.content ~= '' then
+                turnStreamedText = turnStreamedText .. delta.content
+                if isStreaming and data.self then
+                  synchronize(function()
+                    data.self.mOutput.lines.text = data.self.mOutput.lines.text .. delta.content
+                    data.self.mOutput.SelStart = #data.self.mOutput.lines.text
+                  end)
+                end
+              end
+              if delta.tool_calls then
+                for _, tc in ipairs(delta.tool_calls) do
+                  local idx = tc.index or 0
+                  turnAccumToolCalls[idx] = turnAccumToolCalls[idx] or { id = '', name = '', arguments = '' }
+                  if tc.id and tc.id ~= '' then
+                    turnAccumToolCalls[idx].id = tc.id
+                  end
+                  if tc['function'] then
+                    if tc['function'].name and tc['function'].name ~= '' then
+                      turnAccumToolCalls[idx].name = turnAccumToolCalls[idx].name .. tc['function'].name
+                    end
+                    if tc['function'].arguments and tc['function'].arguments ~= '' then
+                      turnAccumToolCalls[idx].arguments = turnAccumToolCalls[idx].arguments .. tc['function'].arguments
                     end
                   end
                 end
@@ -1084,7 +1079,29 @@ Accept: text/event-stream]]
           end
         end
 
+        local function handleOpenAISSELine(line)
+          line = line:gsub('^%s+', ''):gsub('%s+$', '')
+          if line:sub(1, 6) == 'data: ' then
+            local payload = line:sub(7):gsub('^%s+', '')
+            handleOpenAISSEPayload(payload)
+          end
+        end
+
+        if isStreaming then
+          data.Internet.OnReceiveData = function(sender, received)
+            sseBuffer = sseBuffer .. received
+            while true do
+              local nl = sseBuffer:find('\n')
+              if not nl then break end
+              local line = sseBuffer:sub(1, nl - 1)
+              sseBuffer = sseBuffer:sub(nl + 1)
+              handleOpenAISSELine(line)
+            end
+          end
+        end
+
         local result = data.Internet.postURL(url, inputtext)
+        data.Internet.OnReceiveData = nil
         if not result or result:trim() == '' then
           data.Error = true
           textresult = 'No response received from server'
@@ -1103,7 +1120,17 @@ Accept: text/event-stream]]
         local toolCallsToExecute = {}
 
         local isJson, jsonObj = pcall(jsonparser.decode, result)
-        if isJson and jsonObj and jsonObj.choices and jsonObj.choices[1] then
+        if isJson and jsonObj and jsonObj.error then
+          data.Error = true
+          local errMsg = jsonObj.error.message or tostring(jsonObj.error)
+          textresult = 'Error:' .. errMsg
+          if data.self then
+            synchronize(function()
+              data.self.mOutput.lines.add('\n\r *Error: ' .. errMsg .. '*\n\r')
+            end)
+          end
+          break
+        elseif isJson and jsonObj and jsonObj.choices and jsonObj.choices[1] then
           local msg = jsonObj.choices[1].message or {}
           if msg.content then
             parsedFinalText = msg.content
@@ -1119,48 +1146,18 @@ Accept: text/event-stream]]
               })
             end
           end
-          if jsonObj.error then
-            data.Error = true
-            textresult = 'Error:' .. (jsonObj.error.message or tostring(jsonObj.error))
-          end
         else
-          if turnStreamedText ~= '' then
+          if isStreaming then
+            if sseBuffer and sseBuffer ~= '' then
+              handleOpenAISSELine(sseBuffer)
+              sseBuffer = ''
+            end
             parsedFinalText = turnStreamedText
           else
             for line in result:gmatch('[^\r\n]+') do
-              line = line:gsub('^%s+', ''):gsub('%s+$', '')
-              if line:sub(1, 6) == 'data: ' then
-                local payload = line:sub(7):gsub('^%s+', '')
-                if payload ~= '[DONE]' and payload ~= '' then
-                  local ok, chunk = pcall(jsonparser.decode, payload)
-                  if ok and chunk and chunk.choices and chunk.choices[1] then
-                    local delta = chunk.choices[1].delta
-                    if delta then
-                      if delta.content then
-                        parsedFinalText = parsedFinalText .. delta.content
-                      end
-                      if delta.tool_calls then
-                        for _, tc in ipairs(delta.tool_calls) do
-                          local idx = tc.index or 0
-                          turnAccumToolCalls[idx] = turnAccumToolCalls[idx] or { id = '', name = '', arguments = '' }
-                          if tc.id and tc.id ~= '' then
-                            turnAccumToolCalls[idx].id = tc.id
-                          end
-                          if tc['function'] then
-                            if tc['function'].name and tc['function'].name ~= '' then
-                              turnAccumToolCalls[idx].name = turnAccumToolCalls[idx].name .. tc['function'].name
-                            end
-                            if tc['function'].arguments and tc['function'].arguments ~= '' then
-                              turnAccumToolCalls[idx].arguments = turnAccumToolCalls[idx].arguments .. tc['function'].arguments
-                            end
-                          end
-                        end
-                      end
-                    end
-                  end
-                end
-              end
+              handleOpenAISSELine(line)
             end
+            parsedFinalText = turnStreamedText
           end
 
           local sortedIndices = {}
@@ -1170,10 +1167,11 @@ Accept: text/event-stream]]
           table.sort(sortedIndices)
           for _, idx in ipairs(sortedIndices) do
             local tc = turnAccumToolCalls[idx]
+            local finalArgs = (tc.arguments and tc.arguments ~= '') and tc.arguments or '{}'
             table.insert(toolCallsToExecute, {
               id = (tc.id ~= '') and tc.id or ('call_' .. idx),
               name = tc.name,
-              arguments = tc.arguments
+              arguments = finalArgs
             })
           end
         end
@@ -1279,59 +1277,73 @@ Accept: text/event-stream]]
         local inputtext = jsonparser.encode(reqBody)
         data.lastinputtext = inputtext
 
+        local isStreaming = (data.self ~= nil) and (not data.FullAnswerOnly)
         local turnStreamedText = ''
         local turnToolUses = {}
         local turnBlocks = {} --every content block of this turn (text/thinking/redacted_thinking/tool_use) by index, so it can be sent back unchanged
         local sseBuffer = ''
 
-        if data.self and (not data.FullAnswerOnly) then
+        local function handleAnthropicSSEPayload(payload)
+          if payload == '' then return end
+          local ok, chunk = pcall(jsonparser.decode, payload)
+          if not (ok and chunk) then return end
+
+          anthropicTrackBlock(turnBlocks, chunk)
+          if chunk.type == 'content_block_start' then
+            local cb = chunk.content_block
+            if cb and cb.type == 'tool_use' then
+              turnToolUses[chunk.index] = { id = cb.id, name = cb.name, partial_json = '' }
+            end
+          elseif chunk.type == 'content_block_delta' then
+            local delta = chunk.delta
+            if delta then
+              if delta.type == 'text_delta' and delta.text then
+                turnStreamedText = turnStreamedText .. delta.text
+                if isStreaming and data.self then
+                  synchronize(function()
+                    data.self.mOutput.lines.text = data.self.mOutput.lines.text .. delta.text
+                    data.self.mOutput.SelStart = #data.self.mOutput.lines.text
+                  end)
+                end
+              elseif delta.type == 'input_json_delta' and delta.partial_json then
+                if turnToolUses[chunk.index] then
+                  turnToolUses[chunk.index].partial_json = turnToolUses[chunk.index].partial_json .. delta.partial_json
+                end
+              end
+            end
+          elseif chunk.error then
+            local errMsg = chunk.error.message or tostring(chunk.error)
+            if data.self then
+              synchronize(function()
+                data.self.mOutput.lines.add(' *Error:' .. errMsg .. '*\n\r')
+              end)
+            end
+          end
+        end
+
+        local function handleAnthropicSSELine(line)
+          line = line:gsub('^%s+', ''):gsub('%s+$', '')
+          if line:sub(1, 6) == 'data: ' then
+            local payload = line:sub(7):gsub('^%s+', '')
+            handleAnthropicSSEPayload(payload)
+          end
+        end
+
+        if isStreaming then
           data.Internet.OnReceiveData = function(sender, received)
             sseBuffer = sseBuffer .. received
             while true do
               local nl = sseBuffer:find('\n')
               if not nl then break end
-              local line = sseBuffer:sub(1, nl - 1):gsub('^%s+', ''):gsub('%s+$', '')
+              local line = sseBuffer:sub(1, nl - 1)
               sseBuffer = sseBuffer:sub(nl + 1)
-              if line:sub(1, 6) == 'data: ' then
-                local payload = line:sub(7):gsub('^%s+', '')
-                if payload ~= '' then
-                  local ok, chunk = pcall(jsonparser.decode, payload)
-                  if ok and chunk then
-                    anthropicTrackBlock(turnBlocks, chunk)
-                    if chunk.type == 'content_block_start' then
-                      local cb = chunk.content_block
-                      if cb and cb.type == 'tool_use' then
-                        turnToolUses[chunk.index] = { id = cb.id, name = cb.name, partial_json = '' }
-                      end
-                    elseif chunk.type == 'content_block_delta' then
-                      local delta = chunk.delta
-                      if delta then
-                        if delta.type == 'text_delta' and delta.text then
-                          turnStreamedText = turnStreamedText .. delta.text
-                          synchronize(function()
-                            data.self.mOutput.lines.text = data.self.mOutput.lines.text .. delta.text
-                            data.self.mOutput.SelStart = #data.self.mOutput.lines.text
-                          end)
-                        elseif delta.type == 'input_json_delta' and delta.partial_json then
-                          if turnToolUses[chunk.index] then
-                            turnToolUses[chunk.index].partial_json = turnToolUses[chunk.index].partial_json .. delta.partial_json
-                          end
-                        end
-                      end
-                    elseif chunk.error then
-                      local errMsg = chunk.error.message or tostring(chunk.error)
-                      synchronize(function()
-                        data.self.mOutput.lines.add(' *Error:' .. errMsg .. '*\n\r')
-                      end)
-                    end
-                  end
-                end
-              end
+              handleAnthropicSSELine(line)
             end
           end
         end
 
         local result = data.Internet.postURL(url, inputtext)
+        data.Internet.OnReceiveData = nil
         if not result or result:trim() == '' then
           data.Error = true
           textresult = 'No response received from server'
@@ -1351,7 +1363,17 @@ Accept: text/event-stream]]
 
         local verbatimContent = nil --assistant content to store in the history, unchanged (keeps thinking blocks)
         local isJson, jsonObj = pcall(jsonparser.decode, result)
-        if isJson and jsonObj and jsonObj.content and type(jsonObj.content) == 'table' then
+        if isJson and jsonObj and jsonObj.error then
+          data.Error = true
+          local errMsg = jsonObj.error.message or tostring(jsonObj.error)
+          textresult = 'Error:' .. errMsg
+          if data.self then
+            synchronize(function()
+              data.self.mOutput.lines.add('\n\r *Error: ' .. errMsg .. '*\n\r')
+            end)
+          end
+          break
+        elseif isJson and jsonObj and jsonObj.content and type(jsonObj.content) == 'table' then
           verbatimContent = jsonObj.content
           for _, block in ipairs(jsonObj.content) do
             if block.type == 'text' and block.text then
@@ -1364,43 +1386,18 @@ Accept: text/event-stream]]
               })
             end
           end
-          if jsonObj.error then
-            data.Error = true
-            textresult = 'Error:' .. (jsonObj.error.message or tostring(jsonObj.error))
-          end
         else
-          if turnStreamedText ~= '' then
+          if isStreaming then
+            if sseBuffer and sseBuffer ~= '' then
+              handleAnthropicSSELine(sseBuffer)
+              sseBuffer = ''
+            end
             parsedFinalText = turnStreamedText
           else
             for line in result:gmatch('[^\r\n]+') do
-              line = line:gsub('^%s+', ''):gsub('%s+$', '')
-              if line:sub(1, 6) == 'data: ' then
-                local payload = line:sub(7):gsub('^%s+', '')
-                if payload ~= '' then
-                  local ok, chunk = pcall(jsonparser.decode, payload)
-                  if ok and chunk then
-                    anthropicTrackBlock(turnBlocks, chunk) --idempotent: content_block_start resets the block
-                    if chunk.type == 'content_block_start' then
-                      local cb = chunk.content_block
-                      if cb and cb.type == 'tool_use' then
-                        turnToolUses[chunk.index] = { id = cb.id, name = cb.name, partial_json = '' }
-                      end
-                    elseif chunk.type == 'content_block_delta' then
-                      local delta = chunk.delta
-                      if delta then
-                        if delta.type == 'text_delta' and delta.text then
-                          parsedFinalText = parsedFinalText .. delta.text
-                        elseif delta.type == 'input_json_delta' and delta.partial_json then
-                          if turnToolUses[chunk.index] then
-                            turnToolUses[chunk.index].partial_json = turnToolUses[chunk.index].partial_json .. delta.partial_json
-                          end
-                        end
-                      end
-                    end
-                  end
-                end
-              end
+              handleAnthropicSSELine(line)
             end
+            parsedFinalText = turnStreamedText
           end
 
           local sortedIndices = {}
@@ -1724,6 +1721,10 @@ Accept: text/event-stream]]
           break
         end
       end
+    end
+
+    if data.Internet then
+      data.Internet.OnReceiveData = nil
     end
 
     data.result = textresult
@@ -2211,6 +2212,43 @@ function spawnAIDialog(command, extra) --command and extra are optional
 
   f.restoreSession = function(filename)
     return restoreSession(f, data, filename)
+  end
+
+  -- Context menu for markdown output viewer
+  if f.mOutput then
+    local pmOutput = createPopupMenu(f)
+
+    local miCopy = createMenuItem(pmOutput)
+    miCopy.Name = 'miCopy'
+    miCopy.Caption = safeTranslate('&Copy')
+    miCopy.Shortcut = 'Ctrl+C'
+    miCopy.OnClick = function(sender)
+      if f.mOutput.copyToClipboard then
+        f.mOutput.copyToClipboard()
+      end
+    end
+    pmOutput.Items.add(miCopy)
+
+    local miSelectAll = createMenuItem(pmOutput)
+    miSelectAll.Name = 'miSelectAll'
+    miSelectAll.Caption = safeTranslate('Select &All')
+    miSelectAll.Shortcut = 'Ctrl+A'
+    miSelectAll.OnClick = function(sender)
+      if f.mOutput.selectAll then
+        f.mOutput.selectAll()
+      end
+    end
+    pmOutput.Items.add(miSelectAll)
+
+    pmOutput.OnPopup = function(sender)
+      if f.mOutput.hasSelection then
+        miCopy.Enabled = f.mOutput.hasSelection()
+      elseif f.mOutput.SelLength then
+        miCopy.Enabled = (f.mOutput.SelLength > 0)
+      end
+    end
+
+    f.mOutput.PopupMenu = pmOutput
   end
   
   local function startAnimator()
