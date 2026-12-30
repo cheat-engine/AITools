@@ -364,13 +364,12 @@ Finds a specific method overload by scoring parameter names and types.
 - **Returns**: `qword` - `MonoMethod*` handle.
 
 ### `mono_class_enumMethods(class, includeParents)`
-- **Returns**: `table[]` - Alphabetically sorted array of:
+- **Returns**: `table[]` - Indexed array of:
   ```lua
   {
     method = qword,  -- MonoMethod* handle
     name = string,   -- Method name
     flags = integer, -- Method attributes
-    parent = qword   -- Declaring MonoClass* handle
   }
   ```
 

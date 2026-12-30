@@ -70,6 +70,9 @@ unregistersymbol(INJECT)
 dealloc(newmem)
 ```
 
+
+
+
 ---
 
 ## Critical Rules for Crash-Free Scripts
@@ -87,6 +90,8 @@ dealloc(newmem)
   - If the target instruction is 3 bytes (e.g. `sub [rax], ecx`), and the next is 4 bytes (e.g. `mov edx, [rax+4]`), your hook covers 7 bytes.
   - Stolen bytes must include **both** instructions in full.
   - Pad the remaining 2 bytes at `INJECT` with `nop` (`90 90`).
+
+- On x86 systems running windows you can use the `jmp1 <address>` instruction, which is just a 1 byte 0xcc and an injected exception handler that will change the instruction pointer for you
 
 ### 3. Preserving Registers & CPU Flags
 If your custom code modifies registers or performs comparisons, always preserve flags:
@@ -496,6 +501,37 @@ extern char logBuffer[1024];
 - When calling target APIs, ensure the calling convention is specified (`__cdecl`, `__stdcall`, etc.).
 - Functions defined inside a `{$c}` block (that are not internal stubs) are added to Cheat Engine's global symbol list. You can call them directly from regular assembly code (`call MyHelperFunction`).
 
+### C-Headers from other sources ###
+If there are automated structure definition callbacks registered inside CE, like there is for .net/mono, you can use PREPARECHEADER to create internal C headers for the objects instead of hardcoding offsets. This way your script can keep working even when offsets change in an update.
+
+The dot (`.`) in structure names will be replaced by an underscore (_)
+If you need structures to be linked by a path you can define a path of structures in the same PREPARECHEADER command:
+
+example:
+```
+PREPARECHEADER(Hosaf.Stack,m_combatArmy,m_player,m_cachedEntity)
+...
+{$c}
+unsigned long long currentPlayer; //obtained somewhere else
+void *Hosaf_Stack_FixDamage(Hosaf_Stack *instance, void* attacker, int damage, void* damagetype, int critical, int prediction)
+{
+  if ((godmode==1) && (prediction==0))   //check if this stack belongs to the player
+  {
+    if ((instance->m_combatArmy) && (instance->m_combatArmy->m_player) && ((unsigned long long)(instance->m_combatArmy->m_player->m_cachedEntity)==currentPlayer))
+    {
+      critical=0;
+      damage=1; //make it a little more fun
+    }
+  }
+
+  return originalcode(instance, attacker, damage, damagetype, critical, prediction);
+
+}
+{$asm}
+hook(Hosaf.Stack:Damage, Hosaf_Stack_FixDamage, originalcode)
+```
+
+
 ---
 
 ### Critical Rules & Pitfalls for `{$c}` and `{$ccode}`
@@ -515,7 +551,7 @@ extern char logBuffer[1024];
 >   int health = *(int*)(playerBase + 0xB8);
 >   *(float*)(playerBase + 0x140) = 100.0f;
 >   ```
-> - **No Header Includes Needed**: TCC does not have access to standard disk headers (`#include <stdio.h>` will fail). Declare needed functions and structs directly in `{$c}` or `{$ccode}` using `extern` and typedefs.
+> - **No Header Includes Recommended**: Declare needed functions and structs directly in `{$c}` or `{$ccode}` using `extern` and typedefs.
 > - **Stack Alignment**: Cheat Engine's auto-generated safecall stub automatically handles 16-byte stack alignment and register saving before calling your `{$ccode}` function.
 
 ---
